@@ -1,0 +1,604 @@
+<!DOCTYPE html>
+<html>
+
+<head>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>editor</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      background: #111;
+      color: #ddd;
+      font-family: monospace;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    #toolbar {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 8px 12px;
+      border-bottom: 1px solid #333;
+      flex-shrink: 0;
+    }
+
+    #toolbar button,
+    #toolbar label {
+      background: #222;
+      border: 1px solid #444;
+      color: #ddd;
+      font-family: monospace;
+      font-size: 12px;
+      padding: 4px 10px;
+      cursor: pointer;
+    }
+
+    #toolbar button:hover {
+      border-color: #aaa;
+    }
+
+    #toolbar label {
+      cursor: pointer;
+    }
+
+    #time-display {
+      margin-left: auto;
+      font-size: 12px;
+      color: #888;
+    }
+
+    #abs-label {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      color: #888;
+    }
+
+    /* main area */
+    #workspace {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      position: relative;
+    }
+
+    /* annotation lane */
+    #annotation-lane {
+      flex: 1;
+      position: relative;
+      border-bottom: 1px solid #333;
+      overflow: hidden;
+      cursor: crosshair;
+    }
+
+    .note-block {
+      position: absolute;
+      top: 8px;
+      height: calc(100% - 16px);
+      background: #1a2a1a;
+      border: 1px solid #4a4;
+      border-radius: 2px;
+      overflow: hidden;
+    }
+
+    .note-block textarea {
+      width: 100%;
+      height: 100%;
+      background: transparent;
+      border: none;
+      color: #aea;
+      font-family: monospace;
+      font-size: 11px;
+      resize: none;
+      padding: 4px;
+      cursor: text;
+    }
+
+    .note-block textarea:focus {
+      outline: none;
+    }
+
+    .note-block .close-btn {
+      position: absolute;
+      top: 2px;
+      right: 2px;
+      background: none;
+      border: none;
+      color: #666;
+      cursor: pointer;
+      font-size: 10px;
+      line-height: 1;
+      padding: 0 2px;
+    }
+
+    .note-block .close-btn:hover {
+      color: #f66;
+    }
+
+    /* waveform lane */
+    #waveform-lane {
+      height: 120px;
+      position: relative;
+      flex-shrink: 0;
+      overflow: hidden;
+      cursor: ew-resize;
+    }
+
+    #waveform-canvas {
+      position: absolute;
+      top: 0;
+      left: 0;
+    }
+
+    /* playhead */
+    #playhead {
+      position: absolute;
+      top: 0;
+      width: 1px;
+      background: #f88;
+      pointer-events: none;
+      z-index: 10;
+    }
+
+    #playhead-annotation {
+      height: 100%;
+    }
+
+    #playhead-waveform {
+      height: 100%;
+    }
+
+    #empty {
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      color: #444;
+      font-size: 13px;
+      pointer-events: none;
+    }
+  </style>
+</head>
+
+<body>
+
+  <div id="toolbar">
+    <label>
+      <input type="file" id="file-input" accept=".srt" style="display:none">
+      open srt
+    </label>
+    <button id="save-btn" disabled>save srt</button>
+    <button id="export-btn" disabled>export jsonl</button>
+    <label id="abs-label">
+      <input type="checkbox" id="abs-check"> absolute scale
+    </label>
+    <div id="time-display">—</div>
+  </div>
+
+  <div id="workspace">
+    <div id="annotation-lane">
+      <div id="playhead" id="playhead-annotation" style="display:none"></div>
+      <div id="empty">open an srt file to begin</div>
+    </div>
+    <div id="waveform-lane">
+      <canvas id="waveform-canvas"></canvas>
+      <div id="playhead" style="display:none"></div>
+    </div>
+  </div>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+  <script>
+    // --- state ---
+    let frames = [];       // [{t_ms, uS}]
+    let notes = [];        // [{id, t0, t1, text, read}]
+    let sessionName = '';
+    let viewStart = 0;     // ms
+    let viewEnd = 0;       // ms
+    let absScale = false;
+    let globalMin = 0, globalMax = 1;
+    let dragging = null;   // {startX, startT}
+    let dragNote = null;   // in-progress note block el
+    let nextId = 0;
+    let cursorMs = 0;
+
+    const filePicker = document.getElementById('file-input');
+    const saveBtn = document.getElementById('save-btn');
+    const exportBtn = document.getElementById('export-btn');
+    const absCheck = document.getElementById('abs-check');
+    const timeDisplay = document.getElementById('time-display');
+    const annoLane = document.getElementById('annotation-lane');
+    const wfLane = document.getElementById('waveform-lane');
+    const canvas = document.getElementById('waveform-canvas');
+    const ctx = canvas.getContext('2d');
+
+    // playheads (two separate elements)
+    const phAnno = document.createElement('div');
+    phAnno.style.cssText = 'position:absolute;top:0;width:1px;background:#f88;pointer-events:none;z-index:10;display:none;';
+    annoLane.appendChild(phAnno);
+
+    const phWf = document.createElement('div');
+    phWf.style.cssText = 'position:absolute;top:0;width:1px;background:#f88;pointer-events:none;z-index:10;display:none;';
+    wfLane.appendChild(phWf);
+
+    // --- SRT parse ---
+    function parseSRT(text) {
+      const edaFrames = [];
+      const savedNotes = [];
+      const blocks = text.trim().split(/\n\s*\n/);
+      for (const block of blocks) {
+        const lines = block.trim().split('\n');
+        if (lines.length < 3) continue;
+        const tc = lines[1].split('-->');
+        if (tc.length < 2) continue;
+        const t0 = tcToMs(tc[0].trim());
+        const t1 = tcToMs(tc[1].trim());
+        const contentLines = lines.slice(2);
+
+        // note block: no pipe, has [text]
+        const noteMatch = contentLines.join('\n').match(/^\[([^]*)\](\s*READ)?$/);
+        if (noteMatch) {
+          savedNotes.push({ id: nextId++, t0, t1, text: noteMatch[1].replace(/\\n/g, '\n'), read: !!noteMatch[2] });
+          continue;
+        }
+
+        // EDA frame: pipe format (unix_t | uS) or bare uS
+        const edaLine = contentLines.find(l => /[\d.]/.test(l) && !/^\[/.test(l.trim()));
+        if (!edaLine) continue;
+        const pipeMatch = edaLine.match(/[\d.]+\s*\|\s*([\d.]+)/);
+        const bareMatch = edaLine.trim().match(/^([\d.]+)$/);
+        const uS = pipeMatch ? parseFloat(pipeMatch[1]) : bareMatch ? parseFloat(bareMatch[1]) : NaN;
+        if (isNaN(uS)) continue;
+        edaFrames.push({ t_ms: t0, uS });
+      }
+      return { edaFrames, savedNotes };
+    }
+
+    function tcToMs(tc) {
+      // HH:MM:SS,mmm
+      const [hms, ms] = tc.split(',');
+      const [h, m, s] = hms.split(':').map(Number);
+      return ((h * 3600 + m * 60 + s) * 1000) + (parseInt(ms) || 0);
+    }
+
+    function msToTc(ms) {
+      ms = Math.round(ms);
+      const h = Math.floor(ms / 3600000); ms %= 3600000;
+      const m = Math.floor(ms / 60000); ms %= 60000;
+      const s = Math.floor(ms / 1000); ms %= 1000;
+      return `${pad(h)}:${pad(m)}:${pad(s)},${pad(ms, 3)}`;
+    }
+
+    function pad(n, w = 2) { return String(n).padStart(w, '0'); }
+
+    // --- load ---
+    filePicker.onchange = e => {
+      const file = e.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = ev => {
+        const parsed = parseSRT(ev.target.result);
+        frames = parsed.edaFrames;
+        if (!frames.length) return;
+        notes = parsed.savedNotes;
+        sessionName = file.name.replace(/\.srt$/i, '');
+        viewStart = frames[0].t_ms;
+        viewEnd = frames[frames.length - 1].t_ms;
+        globalMin = Math.min(...frames.map(f => f.uS));
+        globalMax = Math.max(...frames.map(f => f.uS));
+        document.getElementById('empty').style.display = 'none';
+        saveBtn.disabled = false;
+        exportBtn.disabled = false;
+        render();
+      };
+      reader.readAsText(file);
+    };
+
+    // toolbar label click -> file input
+    document.querySelector('label').onclick = () => filePicker.click();
+
+    absCheck.onchange = () => { absScale = absCheck.checked; render(); };
+
+    // --- coordinate helpers ---
+    function msToX(ms, laneW) {
+      return (ms - viewStart) / (viewEnd - viewStart) * laneW;
+    }
+
+    function xToMs(x, laneW) {
+      return viewStart + (x / laneW) * (viewEnd - viewStart);
+    }
+
+    // --- render waveform ---
+    function renderWaveform() {
+      const W = wfLane.clientWidth;
+      const H = wfLane.clientHeight;
+      canvas.width = W;
+      canvas.height = H;
+      ctx.clearRect(0, 0, W, H);
+
+      if (!frames.length) return;
+
+      // visible frames
+      const vis = frames.filter(f => f.t_ms >= viewStart && f.t_ms <= viewEnd);
+      if (vis.length < 2) return;
+
+      const lo = absScale ? globalMin : Math.min(...vis.map(f => f.uS));
+      const hi = absScale ? globalMax : Math.max(...vis.map(f => f.uS));
+      const range = (hi - lo) || 1;
+
+      ctx.strokeStyle = 'red';
+      ctx.lineWidth = 1.5;
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+
+      vis.forEach((f, i) => {
+        const x = msToX(f.t_ms, W);
+        const y = H - ((f.uS - lo) / range) * (H - 8) - 4;
+        i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+    }
+
+    // --- render note blocks ---
+    function renderNotes() {
+      const W = annoLane.clientWidth;
+      // remove old blocks
+      annoLane.querySelectorAll('.note-block').forEach(el => el.remove());
+      for (const note of notes) {
+        const x0 = msToX(note.t0, W);
+        const x1 = msToX(note.t1, W);
+        if (x1 < 0 || x0 > W) continue;
+        const el = document.createElement('div');
+        el.className = 'note-block';
+        el.style.left = x0 + 'px';
+        el.style.width = (x1 - x0) + 'px';
+        el.dataset.id = note.id;
+
+        const ta = document.createElement('textarea');
+        ta.value = note.text;
+        ta.placeholder = 'annotate…';
+        ta.onclick = e => e.stopPropagation();
+        ta.oninput = e => { note.text = e.target.value; };
+        el.appendChild(ta);
+
+        const readCb = document.createElement('input');
+        readCb.type = 'checkbox';
+        readCb.checked = !!note.read;
+        readCb.title = 'read';
+        readCb.style.cssText = 'position:absolute;bottom:4px;left:4px;cursor:pointer;';
+        readCb.onclick = e => e.stopPropagation();
+        readCb.onchange = e => { note.read = e.target.checked; };
+        el.appendChild(readCb);
+
+        const cb = document.createElement('button');
+        cb.className = 'close-btn';
+        cb.textContent = '×';
+        cb.onclick = e => {
+          e.stopPropagation();
+          notes = notes.filter(n => n.id !== note.id);
+          render();
+        };
+        el.appendChild(cb);
+        annoLane.appendChild(el);
+      }
+    }
+
+    function render() {
+      renderWaveform();
+      renderNotes();
+      updatePlayhead();
+    }
+
+    function updatePlayhead() {
+      const W = annoLane.clientWidth;
+      const x = msToX(cursorMs, W);
+      if (x >= 0 && x <= W) {
+        phAnno.style.display = 'block';
+        phAnno.style.left = x + 'px';
+        phAnno.style.height = annoLane.clientHeight + 'px';
+        phWf.style.display = 'block';
+        phWf.style.left = x + 'px';
+        phWf.style.height = wfLane.clientHeight + 'px';
+      }
+      timeDisplay.textContent = msToTc(cursorMs);
+    }
+
+    // --- annotation lane: click-drag to create note ---
+    let dragStart = null;
+
+    annoLane.onmousedown = e => {
+      if (e.target !== annoLane) return;
+      const W = annoLane.clientWidth;
+      dragStart = { x: e.offsetX, ms: xToMs(e.offsetX, W) };
+    };
+
+    annoLane.onmousemove = e => {
+      if (!frames.length) return;
+      if (e.target !== annoLane) return;
+      const W = annoLane.clientWidth;
+      cursorMs = xToMs(e.offsetX, W);
+      updatePlayhead();
+
+      if (dragStart) {
+        const x0 = Math.min(dragStart.x, e.offsetX);
+        const x1 = Math.max(dragStart.x, e.offsetX);
+        if (!dragNote) {
+          dragNote = document.createElement('div');
+          dragNote.className = 'note-block';
+          dragNote.style.pointerEvents = 'none';
+          annoLane.appendChild(dragNote);
+        }
+        dragNote.style.left = x0 + 'px';
+        dragNote.style.width = (x1 - x0) + 'px';
+      }
+    };
+
+    annoLane.onmouseup = e => {
+      if (!dragStart) return;
+      const W = annoLane.clientWidth;
+      const ms1 = xToMs(e.offsetX, W);
+      const t0 = Math.min(dragStart.ms, ms1);
+      const t1 = Math.max(dragStart.ms, ms1);
+
+      if (dragNote) { dragNote.remove(); dragNote = null; }
+
+      if (t1 - t0 > 200) { // min 200ms
+        notes.push({ id: nextId++, t0, t1, text: '' });
+        render();
+        // focus the new textarea
+        setTimeout(() => {
+          const last = annoLane.querySelectorAll('.note-block');
+          if (last.length) last[last.length - 1].querySelector('textarea').focus();
+        }, 10);
+      }
+      dragStart = null;
+    };
+
+    // --- waveform lane: pan ---
+    let panStart = null;
+
+    wfLane.onmousedown = e => {
+      panStart = { x: e.clientX, vs: viewStart, ve: viewEnd };
+    };
+
+    window.onmousemove = e => {
+      if (!panStart || !frames.length) return;
+      const W = wfLane.clientWidth;
+      const dx = e.clientX - panStart.x;
+      const span = panStart.ve - panStart.vs;
+      const dms = -(dx / W) * span;
+      const totalStart = frames[0].t_ms;
+      const totalEnd = frames[frames.length - 1].t_ms;
+      viewStart = Math.max(totalStart, Math.min(panStart.vs + dms, totalEnd - span));
+      viewEnd = viewStart + span;
+      render();
+    };
+
+    window.onmouseup = () => { panStart = null; };
+
+    // --- waveform lane: scroll to zoom ---
+    wfLane.onwheel = e => {
+      if (!frames.length) return;
+      e.preventDefault();
+      const W = wfLane.clientWidth;
+      const mouseMs = xToMs(e.offsetX, W);
+      const span = viewEnd - viewStart;
+      const factor = e.deltaY > 0 ? 1.15 : 0.87;
+      const newSpan = Math.max(2000, Math.min(span * factor, frames[frames.length - 1].t_ms - frames[0].t_ms));
+      const ratio = (mouseMs - viewStart) / span;
+      viewStart = mouseMs - ratio * newSpan;
+      viewEnd = viewStart + newSpan;
+      const totalStart = frames[0].t_ms;
+      const totalEnd = frames[frames.length - 1].t_ms;
+      if (viewStart < totalStart) { viewStart = totalStart; viewEnd = viewStart + newSpan; }
+      if (viewEnd > totalEnd) { viewEnd = totalEnd; viewStart = viewEnd - newSpan; }
+      render();
+    };
+
+    // --- waveform mousemove for playhead ---
+    wfLane.onmousemove = e => {
+      if (!frames.length || panStart) return;
+      const W = wfLane.clientWidth;
+      cursorMs = xToMs(e.offsetX, W);
+      updatePlayhead();
+    };
+
+    // --- save ---
+    saveBtn.onclick = () => {
+      if (!frames.length) return;
+
+      let out = '';
+      let idx = 1;
+
+      // EDA frames — clean, no annotations embedded
+      frames.forEach(f => {
+        const start = msToTc(f.t_ms);
+        const end = msToTc(f.t_ms + 50);
+        out += `${idx++}\n${start} --> ${end}\n${f.uS.toFixed(4)}\n\n`;
+      });
+
+      // notes — one block each spanning full drag range
+      notes.forEach(n => {
+        const encoded = n.text.replace(/\n/g, '\\n');
+        out += `${idx++}\n${msToTc(n.t0)} --> ${msToTc(n.t1)}\n[${encoded}]${n.read ? ' READ' : ''}\n\n`;
+      });
+
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([out], { type: 'text/plain' }));
+      a.download = 'annotated.srt';
+      a.hidden = true;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+    };
+
+    // --- feature computation ---
+    function computeFeatures(t0, t1) {
+      const window = frames.filter(f => f.t_ms >= t0 && f.t_ms <= t1);
+      if (window.length < 2) return null;
+
+      const uSvals = window.map(f => f.uS);
+      const amplitude = Math.max(...uSvals) - Math.min(...uSvals);
+
+      // baseline: mean of up to 5 frames before t0
+      const pre = frames.filter(f => f.t_ms < t0).slice(-5);
+      const baseline = pre.length
+        ? pre.reduce((s, f) => s + f.uS, 0) / pre.length
+        : uSvals[0];
+
+      // peak index
+      const peakIdx = uSvals.indexOf(Math.max(...uSvals));
+      const attack_s = (window[peakIdx].t_ms - t0) / 1000;
+      const release_s = (t1 - window[peakIdx].t_ms) / 1000;
+
+      return {
+        amplitude: +amplitude.toFixed(4),
+        attack_s: +attack_s.toFixed(3),
+        release_s: +release_s.toFixed(3),
+        baseline_uS: +baseline.toFixed(4)
+      };
+    }
+
+    // --- export jsonl zip ---
+    exportBtn.onclick = async () => {
+      if (!notes.length) return;
+      const zip = new JSZip();
+      for (const n of notes) {
+        const features = computeFeatures(n.t0, n.t1);
+        const obj = {
+          session: sessionName,
+          t0: +(n.t0 / 1000).toFixed(3),
+          t1: +(n.t1 / 1000).toFixed(3),
+          read: !!n.read,
+          note: n.text,
+          features
+        };
+        const filename = `${sessionName}_${n.t0}.jsonl`;
+        zip.file(filename, JSON.stringify(obj));
+      }
+      const blob = await zip.generateAsync({ type: 'blob' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `${sessionName}_annotations.zip`;
+      a.hidden = true;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+    };
+
+    // --- resize ---
+    window.onresize = () => { if (frames.length) render(); };
+  </script>
+</body>
+
+</html>
