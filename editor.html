@@ -167,6 +167,24 @@
       font-size: 13px;
       pointer-events: none;
     }
+    /* vertical mode */
+    #workspace.vertical {
+      flex-direction: row;
+    }
+
+    #workspace.vertical #annotation-lane {
+      flex: 1;
+      border-bottom: none;
+      border-right: 1px solid #333;
+      cursor: crosshair;
+    }
+
+    #workspace.vertical #waveform-lane {
+      width: 120px;
+      height: auto;
+      flex-shrink: 0;
+      cursor: ns-resize;
+    }
   </style>
 </head>
 
@@ -179,6 +197,7 @@
     </label>
     <button id="save-btn" disabled>save srt</button>
     <button id="export-btn" disabled>export jsonl</button>
+    <button id="flip-btn">flip ↕</button>
     <label id="abs-label">
       <input type="checkbox" id="abs-check"> absolute scale
     </label>
@@ -210,6 +229,7 @@
     let dragNote = null;   // in-progress note block el
     let nextId = 0;
     let cursorMs = 0;
+    let verticalMode = false;
 
     const filePicker = document.getElementById('file-input');
     const saveBtn = document.getElementById('save-btn');
@@ -308,7 +328,18 @@
 
     absCheck.onchange = () => { absScale = absCheck.checked; render(); };
 
+    document.getElementById('flip-btn').onclick = () => {
+      verticalMode = !verticalMode;
+      document.getElementById('workspace').classList.toggle('vertical', verticalMode);
+      document.getElementById('flip-btn').textContent = verticalMode ? 'flip ↔' : 'flip ↕';
+      if (frames.length) render();
+    };
+
     // --- coordinate helpers ---
+    function laneSize(lane) {
+      return verticalMode ? lane.clientHeight : lane.clientWidth;
+    }
+
     function msToX(ms, laneW) {
       return (ms - viewStart) / (viewEnd - viewStart) * laneW;
     }
@@ -327,7 +358,6 @@
 
       if (!frames.length) return;
 
-      // visible frames
       const vis = frames.filter(f => f.t_ms >= viewStart && f.t_ms <= viewEnd);
       if (vis.length < 2) return;
 
@@ -341,27 +371,42 @@
       ctx.lineCap = 'round';
       ctx.beginPath();
 
-      vis.forEach((f, i) => {
-        const x = msToX(f.t_ms, W);
-        const y = H - ((f.uS - lo) / range) * (H - 8) - 4;
-        i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
-      });
+      if (verticalMode) {
+        // time runs top→bottom, amplitude left→right
+        vis.forEach((f, i) => {
+          const y = msToX(f.t_ms, H);
+          const x = ((f.uS - lo) / range) * (W - 8) + 4;
+          i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+        });
+      } else {
+        vis.forEach((f, i) => {
+          const x = msToX(f.t_ms, W);
+          const y = H - ((f.uS - lo) / range) * (H - 8) - 4;
+          i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+        });
+      }
       ctx.stroke();
     }
 
     // --- render note blocks ---
     function renderNotes() {
       const W = annoLane.clientWidth;
-      // remove old blocks
+      const H = annoLane.clientHeight;
+      const span = verticalMode ? H : W;
       annoLane.querySelectorAll('.note-block').forEach(el => el.remove());
       for (const note of notes) {
-        const x0 = msToX(note.t0, W);
-        const x1 = msToX(note.t1, W);
-        if (x1 < 0 || x0 > W) continue;
+        const p0 = msToX(note.t0, span);
+        const p1 = msToX(note.t1, span);
+        if (p1 < 0 || p0 > span) continue;
         const el = document.createElement('div');
         el.className = 'note-block';
-        el.style.left = x0 + 'px';
-        el.style.width = (x1 - x0) + 'px';
+
+        if (verticalMode) {
+          el.style.cssText = `position:absolute;left:8px;width:calc(100% - 16px);top:${p0}px;height:${p1 - p0}px;background:#1a2a1a;border:1px solid #4a4;border-radius:2px;overflow:hidden;`;
+        } else {
+          el.style.left = p0 + 'px';
+          el.style.width = (p1 - p0) + 'px';
+        }
         el.dataset.id = note.id;
 
         const ta = document.createElement('textarea');
@@ -401,14 +446,27 @@
 
     function updatePlayhead() {
       const W = annoLane.clientWidth;
-      const x = msToX(cursorMs, W);
-      if (x >= 0 && x <= W) {
-        phAnno.style.display = 'block';
-        phAnno.style.left = x + 'px';
-        phAnno.style.height = annoLane.clientHeight + 'px';
-        phWf.style.display = 'block';
-        phWf.style.left = x + 'px';
-        phWf.style.height = wfLane.clientHeight + 'px';
+      const H = annoLane.clientHeight;
+      if (verticalMode) {
+        const y = msToX(cursorMs, H);
+        if (y >= 0 && y <= H) {
+          phAnno.style.display = 'block';
+          phAnno.style.left = '0'; phAnno.style.top = y + 'px';
+          phAnno.style.width = annoLane.clientWidth + 'px'; phAnno.style.height = '1px';
+          phWf.style.display = 'block';
+          phWf.style.left = '0'; phWf.style.top = y + 'px';
+          phWf.style.width = wfLane.clientWidth + 'px'; phWf.style.height = '1px';
+        }
+      } else {
+        const x = msToX(cursorMs, W);
+        if (x >= 0 && x <= W) {
+          phAnno.style.display = 'block';
+          phAnno.style.left = x + 'px'; phAnno.style.top = '0';
+          phAnno.style.width = '1px'; phAnno.style.height = annoLane.clientHeight + 'px';
+          phWf.style.display = 'block';
+          phWf.style.left = x + 'px'; phWf.style.top = '0';
+          phWf.style.width = '1px'; phWf.style.height = wfLane.clientHeight + 'px';
+        }
       }
       timeDisplay.textContent = msToTc(cursorMs);
     }
@@ -418,44 +476,50 @@
 
     annoLane.onmousedown = e => {
       if (e.target !== annoLane) return;
-      const W = annoLane.clientWidth;
-      dragStart = { x: e.offsetX, ms: xToMs(e.offsetX, W) };
+      const span = verticalMode ? annoLane.clientHeight : annoLane.clientWidth;
+      const pos = verticalMode ? e.offsetY : e.offsetX;
+      dragStart = { x: pos, ms: xToMs(pos, span) };
     };
 
     annoLane.onmousemove = e => {
       if (!frames.length) return;
       if (e.target !== annoLane) return;
-      const W = annoLane.clientWidth;
-      cursorMs = xToMs(e.offsetX, W);
+      const span = verticalMode ? annoLane.clientHeight : annoLane.clientWidth;
+      const pos = verticalMode ? e.offsetY : e.offsetX;
+      cursorMs = xToMs(pos, span);
       updatePlayhead();
 
       if (dragStart) {
-        const x0 = Math.min(dragStart.x, e.offsetX);
-        const x1 = Math.max(dragStart.x, e.offsetX);
+        const p0 = Math.min(dragStart.x, pos);
+        const p1 = Math.max(dragStart.x, pos);
         if (!dragNote) {
           dragNote = document.createElement('div');
           dragNote.className = 'note-block';
           dragNote.style.pointerEvents = 'none';
           annoLane.appendChild(dragNote);
         }
-        dragNote.style.left = x0 + 'px';
-        dragNote.style.width = (x1 - x0) + 'px';
+        if (verticalMode) {
+          dragNote.style.cssText = `position:absolute;left:8px;width:calc(100% - 16px);top:${p0}px;height:${p1 - p0}px;background:#1a2a1a;border:1px solid #4a4;border-radius:2px;pointer-events:none;`;
+        } else {
+          dragNote.style.left = p0 + 'px';
+          dragNote.style.width = (p1 - p0) + 'px';
+        }
       }
     };
 
     annoLane.onmouseup = e => {
       if (!dragStart) return;
-      const W = annoLane.clientWidth;
-      const ms1 = xToMs(e.offsetX, W);
+      const span = verticalMode ? annoLane.clientHeight : annoLane.clientWidth;
+      const pos = verticalMode ? e.offsetY : e.offsetX;
+      const ms1 = xToMs(pos, span);
       const t0 = Math.min(dragStart.ms, ms1);
       const t1 = Math.max(dragStart.ms, ms1);
 
       if (dragNote) { dragNote.remove(); dragNote = null; }
 
-      if (t1 - t0 > 200) { // min 200ms
+      if (t1 - t0 > 200) {
         notes.push({ id: nextId++, t0, t1, text: '' });
         render();
-        // focus the new textarea
         setTimeout(() => {
           const last = annoLane.querySelectorAll('.note-block');
           if (last.length) last[last.length - 1].querySelector('textarea').focus();
@@ -468,17 +532,24 @@
     let panStart = null;
 
     wfLane.onmousedown = e => {
-      panStart = { x: e.clientX, vs: viewStart, ve: viewEnd };
+      panStart = { x: e.clientX, y: e.clientY, vs: viewStart, ve: viewEnd };
     };
 
     window.onmousemove = e => {
       if (!panStart || !frames.length) return;
-      const W = wfLane.clientWidth;
-      const dx = e.clientX - panStart.x;
       const span = panStart.ve - panStart.vs;
-      const dms = -(dx / W) * span;
       const totalStart = frames[0].t_ms;
       const totalEnd = frames[frames.length - 1].t_ms;
+      let dms;
+      if (verticalMode) {
+        const H = wfLane.clientHeight;
+        const dy = e.clientY - panStart.y;
+        dms = -(dy / H) * span;
+      } else {
+        const W = wfLane.clientWidth;
+        const dx = e.clientX - panStart.x;
+        dms = -(dx / W) * span;
+      }
       viewStart = Math.max(totalStart, Math.min(panStart.vs + dms, totalEnd - span));
       viewEnd = viewStart + span;
       render();
@@ -491,7 +562,8 @@
       if (!frames.length) return;
       e.preventDefault();
       const W = wfLane.clientWidth;
-      const mouseMs = xToMs(e.offsetX, W);
+      const H = wfLane.clientHeight;
+      const mouseMs = verticalMode ? xToMs(e.offsetY, H) : xToMs(e.offsetX, W);
       const span = viewEnd - viewStart;
       const factor = e.deltaY > 0 ? 1.15 : 0.87;
       const newSpan = Math.max(2000, Math.min(span * factor, frames[frames.length - 1].t_ms - frames[0].t_ms));
@@ -508,8 +580,9 @@
     // --- waveform mousemove for playhead ---
     wfLane.onmousemove = e => {
       if (!frames.length || panStart) return;
-      const W = wfLane.clientWidth;
-      cursorMs = xToMs(e.offsetX, W);
+      const span = verticalMode ? wfLane.clientHeight : wfLane.clientWidth;
+      const pos = verticalMode ? e.offsetY : e.offsetX;
+      cursorMs = xToMs(pos, span);
       updatePlayhead();
     };
 
